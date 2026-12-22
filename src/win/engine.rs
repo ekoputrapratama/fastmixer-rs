@@ -190,12 +190,24 @@ fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, 
     boost_thread();
     let mut last_err = String::new();
     while !stop.load(Ordering::Relaxed) {
+        // A muted input lets go of its device, so a Bluetooth headset can
+        // leave call mode and other apps get the mic to themselves.
+        if level.is_muted() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         match open_input(&input) {
             Ok(opened) => {
                 last_err.clear();
                 log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
-                if let Err(e) = run_input(&opened, &mut writers, &level, &stop) {
-                    log::warn!("Input '{}' stopped: {e}; reopening", input.name);
+                match run_input(&opened, &mut writers, &level, &stop) {
+                    Err(e) => log::warn!("Input '{}' stopped: {e}; reopening", input.name),
+                    Ok(()) if level.is_muted() => {
+                        log::info!("Input '{}' muted, device released", input.name);
+                        let _ = opened.client.stop_stream();
+                        continue;
+                    }
+                    Ok(()) => {}
                 }
                 let _ = opened.client.stop_stream();
             }
@@ -221,7 +233,7 @@ fn run_input(opened: &OpenedInput, writers: &mut [RouteWriter], level: &Level, s
     let mut floats: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
     let mut stereo: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
     let mut last_check = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !level.is_muted() {
         // Loopback streams send no events while nothing plays, so don't treat
         // a timeout as an error.
         let _ = event.wait_for_event(10);
@@ -320,7 +332,7 @@ fn run_output(
     render.write_to_device(&vec![0u8; first * CHANNELS * 4], None)?;
     client.start_stream()?;
     while !stop.load(Ordering::Relaxed) {
-        if event.wait_for_event(200).is_err() {
+        if event.wait_for_event(1000).is_err() {
             // The device may have been unplugged or changed format.
             return Err("no events from the device".into());
         }

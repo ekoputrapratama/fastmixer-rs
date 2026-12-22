@@ -29,6 +29,10 @@ impl Level {
         self.mute.store(mute, Ordering::Relaxed);
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.mute.load(Ordering::Relaxed)
+    }
+
     /// Linear gain, 0 when muted.
     pub fn gain(&self) -> f32 {
         if self.mute.load(Ordering::Relaxed) {

@@ -187,6 +187,12 @@ impl SettingsApp {
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
+        // Don't save half-typed names: each save of a renamed output restarts
+        // the audio. Wait until typing stops (the field loses focus).
+        if ctx.egui_wants_keyboard_input() && self.cfg.shape() != self.saved.shape() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
         if self.cfg != self.saved {
             let t = *self.changed_at.get_or_insert_with(Instant::now);
             if t.elapsed() >= Duration::from_millis(400) {
@@ -229,6 +235,12 @@ impl SettingsApp {
             )
         };
         let _ = self.started;
+        // A muted input has let go of its device, so show it as silent.
+        let ins: Vec<f32> = ins
+            .iter()
+            .enumerate()
+            .map(|(i, v)| if self.cfg.inputs.get(i).is_some_and(|x| x.mute) { 0.0 } else { *v })
+            .collect();
         fall(&mut self.shown_in, &ins, self.cfg.inputs.len());
         fall(&mut self.shown_out, &outs, self.cfg.outputs.len());
     }
