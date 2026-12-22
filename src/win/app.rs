@@ -216,3 +216,26 @@ fn tray_icon_image() -> Icon {
     }
     Icon::from_rgba(px, n as u32, n as u32).expect("icon")
 }
+
+/// True while the audio engine process is running.
+pub fn engine_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let w: Vec<u16> = ENGINE_MUTEX.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, w.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
+pub fn start_engine() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--background").spawn();
+    }
+}

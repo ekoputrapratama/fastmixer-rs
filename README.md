@@ -46,7 +46,9 @@ Sound settings → More sound settings → Communications → "Do nothing".
 | All apps' sound | Every app except FastMixer itself (Windows 10 2004 or later) |
 | One app's sound | One app and its child processes, by exe name |
 
-Each input has gain, mute and "send to" checkboxes for every output. Each
+The window shows each input and output as a channel strip with a fader,
+live level meters, a mute button and "send to" buttons for every output.
+Each input has gain, mute and "send to" buttons for every output. Each
 output has a device, gain and mute. The tray menu has Mute all outputs,
 Restart audio, Start with Windows and Quit.
 
@@ -65,7 +67,7 @@ Restart audio, Start with Windows and Quit.
 ## Not included yet
 
 - Its own virtual devices (needs a signed Windows driver). Use VB-Cable.
-- EQ, compressor, noise gate, level meters.
+- EQ, compressor, noise gate.
 
 ## Building
 
