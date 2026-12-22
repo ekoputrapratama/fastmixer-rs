@@ -113,6 +113,56 @@ impl Config {
         }
     }
 
+    /// Voicemeeter-style setup, for when Windows' default playback device is
+    /// the virtual cable: every app already plays into the cable, so the
+    /// call hears it without FastMixer's help. FastMixer adds your mic to the
+    /// cable and plays all app sound (except its own) to your headphones.
+    pub fn cable_default_preset(cable: String, headphones: Option<String>) -> Config {
+        let (call, phones) = ("Call mic".to_string(), "Headphones".to_string());
+        Config {
+            latency_ms: 30,
+            inputs: vec![
+                Input {
+                    name: "Mic".into(),
+                    source: Source::Mic { device: String::new() },
+                    send_to: vec![call.clone()],
+                    ..Default::default()
+                },
+                Input {
+                    name: "Desktop".into(),
+                    source: Source::AllApps,
+                    send_to: vec![phones.clone()],
+                    ..Default::default()
+                },
+            ],
+            outputs: vec![
+                Output {
+                    name: phones,
+                    // Muted until a real device is known, so it can't play
+                    // back into the cable.
+                    mute: headphones.is_none(),
+                    device: headphones.unwrap_or_default(),
+                    ..Default::default()
+                },
+                Output { name: call, device: cable, ..Default::default() },
+            ],
+        }
+    }
+
+    /// The right starting setup for this PC.
+    /// `default_playback` is Windows' current default playback device and
+    /// `playback` every playback device.
+    pub fn preset_for(default_playback: Option<&str>, playback: &[String]) -> Config {
+        let cable = playback.iter().find(|n| is_cable(n)).cloned();
+        match (cable, default_playback) {
+            (Some(cable), Some(def)) if is_cable(def) => {
+                let phones = playback.iter().find(|n| !is_cable(n)).cloned();
+                Config::cable_default_preset(cable, phones)
+            }
+            (cable, _) => Config::call_preset(cable),
+        }
+    }
+
     /// Same config with gains and mutes cleared. Two configs with the same
     /// shape can be switched without restarting the audio streams.
     pub fn shape(&self) -> Config {
@@ -150,6 +200,12 @@ impl Config {
         std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
         std::fs::rename(&tmp, &path)
     }
+}
+
+/// True for the playback side of a virtual cable (VB-Cable and similar).
+pub fn is_cable(device: &str) -> bool {
+    let l = device.to_lowercase();
+    l.contains("cable input") || l.contains("virtual cable") || l.contains("vb-audio")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -197,6 +253,28 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"inputs":[{"name":"Mic"}]}"#).unwrap();
         assert_eq!(c.latency_ms, 30);
         assert_eq!(c.inputs[0].source, Source::Mic { device: String::new() });
+    }
+
+    #[test]
+    fn picks_preset_from_default_device() {
+        let devs = vec![
+            "Speakers (Realtek(R) Audio)".to_string(),
+            "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+        ];
+        // Windows plays into the cable: desktop to headphones, mic to the call only.
+        let c = Config::preset_for(Some("CABLE Input (VB-Audio Virtual Cable)"), &devs);
+        assert_eq!(c.outputs[0].device, "Speakers (Realtek(R) Audio)");
+        assert!(!c.outputs[0].mute);
+        assert_eq!(c.outputs[1].device, "CABLE Input (VB-Audio Virtual Cable)");
+        assert_eq!(c.inputs[0].send_to, vec!["Call mic"]);
+        assert_eq!(c.inputs[1].send_to, vec!["Headphones"]);
+        // Windows plays to the speakers: both into the call.
+        let c = Config::preset_for(Some("Speakers (Realtek(R) Audio)"), &devs);
+        assert_eq!(c.outputs.len(), 1);
+        assert_eq!(c.inputs[1].send_to, vec!["Call mic"]);
+        // No cable at all: call output starts muted.
+        let c = Config::preset_for(Some("Speakers"), &["Speakers".to_string()]);
+        assert!(c.outputs[0].mute);
     }
 
     #[test]

@@ -55,8 +55,21 @@ pub fn apps_with_sound() -> Vec<String> {
 
 /// A virtual cable's playback side, if one is installed (VB-Cable or similar).
 pub fn find_cable() -> Option<String> {
-    playback().into_iter().find(|n| {
-        let l = n.to_lowercase();
-        l.contains("cable input") || l.contains("virtual cable")
-    })
+    playback().into_iter().find(|n| crate::config::is_cable(n))
+}
+
+/// Windows' current default playback device.
+pub fn default_playback() -> Option<String> {
+    let _ = initialize_mta();
+    DeviceEnumerator::new()
+        .ok()?
+        .get_default_device(Direction::Render)
+        .ok()?
+        .get_friendlyname()
+        .ok()
+}
+
+/// The starting setup that fits this PC's devices.
+pub fn preset() -> crate::config::Config {
+    crate::config::Config::preset_for(default_playback().as_deref(), &playback())
 }

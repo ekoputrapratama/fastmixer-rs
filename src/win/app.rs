@@ -66,9 +66,10 @@ pub fn run(t0: Instant, background: bool) {
         Some(c) => c,
         None => {
             // Looked up on a helper thread so this thread's COM mode stays free for the tray.
-            let cable = std::thread::spawn(devices::find_cable).join().ok().flatten();
-            log::info!("First run, virtual cable: {cable:?}");
-            let c = Config::call_preset(cable);
+            let c = std::thread::spawn(devices::preset)
+                .join()
+                .unwrap_or_else(|_| Config::call_preset(None));
+            log::info!("First run setup: {:?}", c);
             if let Err(e) = c.save() {
                 log::error!("Could not save first config: {e}");
             }

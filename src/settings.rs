@@ -2,7 +2,7 @@
 //! so the always-running audio process never loads any UI code. Every change
 //! is saved to config.json a moment later, and the engine picks it up.
 
-use crate::config::{Config, Input, Output, Source};
+use crate::config::{is_cable, Config, Input, Output, Source};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, TextStyle,
     pos2, vec2,
@@ -84,9 +84,18 @@ struct Lists {
     recording: Vec<String>,
     apps: Vec<String>,
     cable: Option<String>,
+    default_playback: Option<String>,
 }
 
 impl Lists {
+    fn preset(&self) -> Config {
+        Config::preset_for(self.default_playback.as_deref(), &self.playback)
+    }
+
+    fn windows_plays_into_cable(&self) -> bool {
+        self.default_playback.as_deref().is_some_and(is_cable)
+    }
+
     /// Device lookups use COM in its multithreaded mode, which the window's
     /// own thread can't switch to, so they run on a helper thread.
     fn load() -> Lists {
@@ -95,6 +104,7 @@ impl Lists {
             recording: vec![],
             apps: vec![],
             cable: None,
+            default_playback: None,
         })
     }
 
@@ -106,6 +116,7 @@ impl Lists {
                 recording: devices::recording(),
                 apps: devices::apps_with_sound(),
                 cable: devices::find_cable(),
+                default_playback: devices::default_playback(),
             }
         }
         #[cfg(not(windows))]
@@ -119,6 +130,7 @@ impl Lists {
                 recording: vec!["Microphone (USB Audio)".into()],
                 apps: vec!["chrome.exe".into(), "Spotify.exe".into()],
                 cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
+                default_playback: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
             }
         }
     }
@@ -274,6 +286,10 @@ impl eframe::App for SettingsApp {
                 self.help_card(ui);
                 ui.add_space(10.0);
             }
+            if self.needs_headphones() {
+                self.cable_banner(ui);
+                ui.add_space(10.0);
+            }
             let bottom_h = 62.0;
             let body_h = (ui.available_height() - bottom_h - 12.0).max(200.0);
             egui::ScrollArea::both()
@@ -317,6 +333,47 @@ impl SettingsApp {
         });
     }
 
+    /// Windows plays everything into the cable, but nothing in FastMixer
+    /// plays to a real device, so you would hear nothing.
+    fn needs_headphones(&self) -> bool {
+        self.lists.windows_plays_into_cable()
+            && !self.cfg.outputs.iter().any(|o| {
+                !o.mute
+                    && !o.device.is_empty()
+                    && !is_cable(&o.device)
+                    && self.cfg.inputs.iter().any(|i| !i.mute && i.send_to.contains(&o.name))
+            })
+    }
+
+    fn cable_banner(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(52, 44, 16))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(120, 98, 20)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("You won't hear anything yet").strong().color(YELLOW));
+                        ui.label(
+                            RichText::new(
+                                "Windows plays everything into CABLE Input, so you only hear what FastMixer \
+                                 sends to your headphones.",
+                            )
+                            .color(TEXT),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(accent_button("Set up headphones")).clicked() {
+                            self.cfg = self.lists.preset();
+                            self.status = "Set up for CABLE Input as the Windows default".into();
+                        }
+                    });
+                });
+            });
+    }
+
     fn help_card(&self, ui: &mut egui::Ui) {
         card(PANEL).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -330,6 +387,7 @@ impl SettingsApp {
                 "2.  In your call app, choose CABLE Output as the microphone.",
                 "3.  If people hear themselves, set Desktop to One app and pick the app they should hear.",
                 "4.  If your own sound gets quieter during calls: Sound settings → More sound settings → Communications → Do nothing.",
+                "5.  If Windows plays into CABLE Input: send Desktop to your headphones (not to Call mic), and set your call app's speaker to your headphones.",
             ] {
                 ui.label(RichText::new(line).color(MUTED));
             }
@@ -438,8 +496,8 @@ impl SettingsApp {
                 }
                 ui.label("Start with Windows");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Reset to call setup").clicked() {
-                        self.cfg = Config::call_preset(self.lists.cable.clone());
+                    if ui.button("Reset to recommended setup").clicked() {
+                        self.cfg = self.lists.preset();
                     }
                     if ui.button("Refresh devices").clicked() {
                         self.lists = Lists::load();
@@ -589,7 +647,7 @@ fn device_combo(
     };
     egui::ComboBox::from_id_salt(id)
         .width(INNER_W)
-        .selected_text(RichText::new(short(&shown, 21)).small())
+        .selected_text(RichText::new(short(&shown, 17)).small())
         .show_ui(ui, |ui| {
             ui.set_min_width(280.0);
             ui.selectable_value(value, String::new(), default_label);
@@ -767,7 +825,7 @@ fn input_strip(
                 let shown = if exe.is_empty() { "Pick an app…".to_string() } else { exe.clone() };
                 egui::ComboBox::from_id_salt(("app", i))
                     .width(INNER_W)
-                    .selected_text(RichText::new(short(&shown, 21)).small())
+                    .selected_text(RichText::new(short(&shown, 17)).small())
                     .show_ui(ui, |ui| {
                         ui.set_min_width(220.0);
                         if lists.apps.is_empty() {
@@ -873,7 +931,6 @@ fn pill(ui: &mut egui::Ui, dot: Color32, text: &str) {
         });
 }
 
-#[cfg(windows)]
 fn accent_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(4, 30, 26)))
         .fill(ACCENT)
