@@ -43,7 +43,7 @@ fn main() {
 
     #[cfg(windows)]
     {
-        let background = has("--background");
+        let background = win::startup::launched_at_sign_in(has("--background"));
         if !win::app::claim_single_instance(win::app::ENGINE_MUTEX) {
             // Already running: a normal launch (Start menu, double-click)
             // means the user wants the window.

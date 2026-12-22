@@ -82,6 +82,32 @@ Restart audio, Start with Windows and Quit.
 - Its own virtual devices (needs a signed Windows driver). Use VB-Cable.
 - EQ, compressor, noise gate.
 
+## Microsoft Store (MSIX)
+
+1. In Partner Center, reserve the name FastMixer, then copy its identity
+   (Product management → Product identity) into `windows/msix/identity.json`:
+   `name` (Package/Identity/Name), `publisher` (Package/Identity/Publisher,
+   starting `CN=`) and `publisher_display_name`.
+2. On Windows with the Windows SDK installed:
+   ```
+   cargo build --release
+   powershell -File tools/make_msix.ps1 -Exe target/release/fastmixer.exe -OutDir msix
+   ```
+   This makes `msix/fastmixer-store.msix`, unsigned, to upload in Partner
+   Center (the Store signs it). With `-CertPath my.pfx -CertPassword ...` it
+   makes a signed `msix/fastmixer.msix` you can install by double-clicking,
+   once the certificate is trusted on that PC.
+3. CI builds the same package on every push. With the repo secrets
+   `MSIX_CERTIFICATE` (base64 of a .pfx) and `MSIX_CERTIFICATE_PASSWORD` it
+   signs it, and `v*` tags attach it to the GitHub release.
+
+In the Store version, Start with Windows uses the package's startup task
+(listed in Windows Settings → Apps → Startup) and is off until you turn it
+on. Its settings and log live in the package's own folder:
+`%LOCALAPPDATA%\Packages\<FastMixer package>\LocalCache\Roaming\fastmixer`.
+
+`tools/make_icon.py` redraws the icon and every image the package needs.
+
 ## Building
 
 ```

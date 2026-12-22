@@ -1,0 +1,7 @@
+{
+  "_comment": "Copy these from Partner Center: FastMixer > Product management > Product identity. Leave name and publisher empty to build a test package.",
+  "name": "",
+  "publisher": "",
+  "publisher_display_name": "",
+  "display_name": "FastMixer"
+}

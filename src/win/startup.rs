@@ -1,5 +1,9 @@
 //! Starting with Windows.
 //!
+//! Installed from the MSIX package (Microsoft Store), the package's own
+//! startup task is used, which Windows lists under Startup apps.
+//!
+//! Otherwise:
 //! Apps in the registry Run key are started by Explorer after a delay, often
 //! several seconds, and late in the sign-in queue. A Task Scheduler task with a
 //! logon trigger starts as soon as the user signs in, so that is tried first,
@@ -32,7 +36,7 @@ fn run(cmd: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-pub fn task_exists() -> bool {
+fn task_exists() -> bool {
     run("schtasks", &["/Query", "/TN", TASK])
 }
 
@@ -52,13 +56,13 @@ fn run_key_exists() -> bool {
     }
 }
 
-pub fn is_enabled() -> bool {
+fn plain_is_enabled() -> bool {
     task_exists() || run_key_exists()
 }
 
 /// Turns on starting at sign-in. Returns a short note on how it was done.
-pub fn enable() -> String {
-    disable();
+fn plain_enable() -> String {
+    plain_disable();
     if create_task() {
         log::info!("Start with Windows: Task Scheduler logon task");
         return "Starts right at sign-in (Task Scheduler)".into();
@@ -83,7 +87,7 @@ pub fn enable() -> String {
     }
 }
 
-pub fn disable() {
+fn plain_disable() {
     if task_exists() {
         run("schtasks", &["/Delete", "/TN", TASK, "/F"]);
     }
@@ -142,4 +146,110 @@ fn create_task() -> bool {
     let ok = run("schtasks", &["/Create", "/TN", TASK, "/XML", &path.display().to_string(), "/F"]);
     let _ = std::fs::remove_file(&path);
     ok
+}
+
+// ---------- public API: picks the packaged or plain way ----------
+
+pub fn is_enabled() -> bool {
+    if packaged::is_packaged() { packaged::is_enabled() } else { plain_is_enabled() }
+}
+
+/// Turns on starting at sign-in. Returns a short note on how it went.
+pub fn enable() -> String {
+    if packaged::is_packaged() {
+        match packaged::set(true) {
+            Ok(()) => "Starts when you sign in".into(),
+            Err(e) => e,
+        }
+    } else {
+        plain_enable()
+    }
+}
+
+pub fn disable() {
+    if packaged::is_packaged() {
+        if let Err(e) = packaged::set(false) {
+            log::warn!("Could not turn off the startup task: {e}");
+        }
+    } else {
+        plain_disable();
+    }
+}
+
+/// True when this copy was started at sign-in: by the `--background` flag,
+/// or by the MSIX package's startup task (which can't pass arguments).
+pub fn launched_at_sign_in(background_flag: bool) -> bool {
+    background_flag || (packaged::is_packaged() && packaged::launched_by_startup_task())
+}
+
+pub fn is_packaged() -> bool {
+    packaged::is_packaged()
+}
+
+/// The startup task declared in windows/msix/AppxManifest.xml.
+mod packaged {
+    use windows::core::HSTRING;
+    use windows::ApplicationModel::{StartupTask, StartupTaskState};
+    use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    const TASK_ID: &str = "FastMixerStartup";
+
+    /// True when running from an installed MSIX package.
+    pub fn is_packaged() -> bool {
+        let mut len = 0u32;
+        unsafe { GetCurrentPackageFullName(&mut len, None) != APPMODEL_ERROR_NO_PACKAGE }
+    }
+
+    /// Runs `f` on a short-lived thread of its own, so waiting for the
+    /// Windows Runtime never blocks inside a UI thread's apartment.
+    fn on_worker<T: Send + 'static>(
+        f: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
+    ) -> Result<T, String> {
+        std::thread::spawn(move || {
+            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let out = f();
+            if init.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            out
+        })
+        .join()
+        .map_err(|_| "the startup task check crashed".to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    fn task() -> windows::core::Result<StartupTask> {
+        StartupTask::GetAsync(&HSTRING::from(TASK_ID))?.join()
+    }
+
+    pub fn launched_by_startup_task() -> bool {
+        use windows::ApplicationModel::Activation::ActivationKind;
+        use windows::ApplicationModel::AppInstance;
+        on_worker(|| AppInstance::GetActivatedEventArgs()?.Kind())
+            .is_ok_and(|kind| kind == ActivationKind::StartupTask)
+    }
+
+    pub fn is_enabled() -> bool {
+        on_worker(|| task()?.State()).is_ok_and(|s| {
+            s == StartupTaskState::Enabled || s == StartupTaskState::EnabledByPolicy
+        })
+    }
+
+    pub fn set(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            return on_worker(|| task()?.Disable());
+        }
+        match on_worker(|| task()?.RequestEnableAsync()?.join())? {
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => Ok(()),
+            StartupTaskState::DisabledByUser => Err(
+                "FastMixer is turned off under Startup apps in Windows Settings; turn it on there".into(),
+            ),
+            StartupTaskState::DisabledByPolicy => {
+                Err("Your organization doesn't allow apps to start when you sign in".into())
+            }
+            _ => Err("Windows didn't turn on starting at sign-in".into()),
+        }
+    }
 }
