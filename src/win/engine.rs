@@ -1,0 +1,345 @@
+//! The audio engine: one thread per input, one per output, connected by a
+//! ring buffer for every input→output send. All streams are opened as 48 kHz
+//! stereo float and Windows converts to and from each device's own format.
+
+use crate::config::{Config, Input, Output, Source};
+use crate::dsp::{self, Level, RouteReader, RouteWriter, CHANNELS, RATE};
+use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use wasapi::{
+    initialize_mta, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
+};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+pub struct Engine {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    inputs: Vec<Arc<Level>>,
+    outputs: Vec<Arc<Level>>,
+    shape: Config,
+}
+
+impl Engine {
+    pub fn start(cfg: &Config, master_mute: Arc<AtomicBool>, t0: Instant) -> Engine {
+        let stop = Arc::new(AtomicBool::new(false));
+        let inputs: Vec<Arc<Level>> =
+            cfg.inputs.iter().map(|i| Arc::new(Level::new(i.gain_db, i.mute))).collect();
+        let outputs: Vec<Arc<Level>> =
+            cfg.outputs.iter().map(|o| Arc::new(Level::new(o.gain_db, o.mute))).collect();
+
+        let mut writers: Vec<Vec<RouteWriter>> = cfg.inputs.iter().map(|_| Vec::new()).collect();
+        let mut readers: Vec<Vec<RouteReader>> = cfg.outputs.iter().map(|_| Vec::new()).collect();
+        for (i, input) in cfg.inputs.iter().enumerate() {
+            for (o, output) in cfg.outputs.iter().enumerate() {
+                if !input.send_to.iter().any(|n| n == &output.name) {
+                    continue;
+                }
+                if feeds_back(input, output) {
+                    log::warn!(
+                        "Skipping {} -> {}: it would play the device's own sound back into it",
+                        input.name,
+                        output.name
+                    );
+                    continue;
+                }
+                let (w, r) = dsp::route(cfg.latency_ms);
+                writers[i].push(w);
+                readers[o].push(r);
+            }
+        }
+
+        let mut threads = Vec::new();
+        // Outputs first, so they are ready by the time the first sound arrives.
+        for ((output, level), rs) in cfg.outputs.iter().zip(&outputs).zip(readers) {
+            if rs.is_empty() {
+                continue;
+            }
+            let (output, level, stop, mm) =
+                (output.clone(), level.clone(), stop.clone(), master_mute.clone());
+            threads.push(spawn(&output.name.clone(), move || {
+                output_thread(output, rs, level, mm, stop, t0)
+            }));
+        }
+        for ((input, level), ws) in cfg.inputs.iter().zip(&inputs).zip(writers) {
+            if ws.is_empty() {
+                continue;
+            }
+            let (input, level, stop) = (input.clone(), level.clone(), stop.clone());
+            threads.push(spawn(&input.name.clone(), move || input_thread(input, ws, level, stop, t0)));
+        }
+        log::info!("Engine started {} audio threads", threads.len());
+        Engine { stop, threads, inputs, outputs, shape: cfg.shape() }
+    }
+
+    /// Applies a new config. Returns false if the routing changed and the
+    /// engine has to be restarted instead.
+    pub fn apply_levels(&self, cfg: &Config) -> bool {
+        if cfg.shape() != self.shape {
+            return false;
+        }
+        for (l, i) in self.inputs.iter().zip(&cfg.inputs) {
+            l.set(i.gain_db, i.mute);
+        }
+        for (l, o) in self.outputs.iter().zip(&cfg.outputs) {
+            l.set(o.gain_db, o.mute);
+        }
+        true
+    }
+
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    std::thread::Builder::new().name(name.to_string()).spawn(f).expect("spawn audio thread")
+}
+
+/// Loopback of a playback device sent back into that same device would echo forever.
+fn feeds_back(input: &Input, output: &Output) -> bool {
+    matches!(&input.source, Source::PlaybackDevice { device } if *device == output.device)
+}
+
+fn format() -> WaveFormat {
+    WaveFormat::new(32, 32, SampleType::Float, RATE as usize, CHANNELS, None)
+}
+
+/// Asks Windows to schedule this thread like a pro audio app (MMCSS).
+fn boost_thread() {
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut task = 0u32;
+    unsafe {
+        AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task);
+    }
+}
+
+fn device_client(direction: Direction, name: &str) -> Res<AudioClient> {
+    if name.is_empty() {
+        // Follows the Windows default device when it changes.
+        return Ok(AudioClient::new_default_device_client(direction)?);
+    }
+    let en = DeviceEnumerator::new()?;
+    let coll = en.get_device_collection(direction)?;
+    let mut partial = None;
+    for i in 0..coll.get_nbr_devices()? {
+        let dev = coll.get_device_at_index(i)?;
+        let fname = dev.get_friendlyname()?;
+        if fname == name {
+            return Ok(dev.get_iaudioclient()?);
+        }
+        if partial.is_none() && fname.to_lowercase().contains(&name.to_lowercase()) {
+            partial = Some(dev);
+        }
+    }
+    match partial {
+        Some(dev) => Ok(dev.get_iaudioclient()?),
+        None => Err(format!("device not found: {name}").into()),
+    }
+}
+
+/// How long to wait between tries when a device or app isn't there yet.
+/// At sign-in Windows can take a few seconds to bring audio devices up.
+const RETRY: Duration = Duration::from_millis(500);
+
+fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
+    let end = Instant::now() + d;
+    while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---------- inputs ----------
+
+struct OpenedInput {
+    client: AudioClient,
+    /// For an app's sound: the process we capture, to notice when it closes.
+    app_pid: Option<u32>,
+}
+
+fn open_input(input: &Input) -> Res<OpenedInput> {
+    let fmt = format();
+    let (mut client, app_pid, buffer) = match &input.source {
+        Source::Mic { device } => (device_client(Direction::Capture, device)?, None, 200_000),
+        // A render device opened for capture = loopback of what it plays.
+        Source::PlaybackDevice { device } => (device_client(Direction::Render, device)?, None, 200_000),
+        Source::AllApps => {
+            // Exclude our own process tree, so the mixer never hears itself.
+            let me = std::process::id();
+            (AudioClient::new_application_loopback_client(me, false)?, None, 200_000)
+        }
+        Source::App { exe } => {
+            let pid = super::procs::find_root(exe).ok_or_else(|| format!("{exe} is not running"))?;
+            (AudioClient::new_application_loopback_client(pid, true)?, Some(pid), 200_000)
+        }
+    };
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: buffer };
+    client.initialize_client(&fmt, Direction::Capture, mode, None)?;
+    Ok(OpenedInput { client, app_pid })
+}
+
+fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, stop: Arc<AtomicBool>, t0: Instant) {
+    let _ = initialize_mta();
+    boost_thread();
+    let mut last_err = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        match open_input(&input) {
+            Ok(opened) => {
+                last_err.clear();
+                log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
+                if let Err(e) = run_input(&opened, &mut writers, &level, &stop) {
+                    log::warn!("Input '{}' stopped: {e}; reopening", input.name);
+                }
+                let _ = opened.client.stop_stream();
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg != last_err {
+                    log::warn!("Input '{}' not ready: {msg}; will keep trying", input.name);
+                    last_err = msg;
+                }
+            }
+        }
+        sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+fn run_input(opened: &OpenedInput, writers: &mut [RouteWriter], level: &Level, stop: &AtomicBool) -> Res<()> {
+    let client = &opened.client;
+    let event = client.set_get_eventhandle()?;
+    let capture = client.get_audiocaptureclient()?;
+    client.start_stream()?;
+    let block = (CHANNELS * 4) as usize;
+    let mut bytes = vec![0u8; RATE as usize * block]; // one second, more than any packet
+    let mut floats: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
+    let mut stereo: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
+    let mut last_check = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        // Loopback streams send no events while nothing plays, so don't treat
+        // a timeout as an error.
+        let _ = event.wait_for_event(10);
+        loop {
+            let frames = capture.get_next_packet_size()?.unwrap_or(0) as usize;
+            if frames == 0 {
+                break;
+            }
+            let (got, _info) = capture.read_from_device(&mut bytes[..frames.max(1) * block])?;
+            let got = got as usize;
+            floats.clear();
+            floats.extend(
+                bytes[..got * block]
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            );
+            dsp::to_stereo(&floats, CHANNELS, level.gain(), &mut stereo);
+            for w in writers.iter_mut() {
+                w.push(&stereo);
+            }
+        }
+        if let Some(pid) = opened.app_pid {
+            if last_check.elapsed() > Duration::from_secs(2) {
+                last_check = Instant::now();
+                if !super::procs::is_alive(pid) {
+                    return Err("the app closed".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- outputs ----------
+
+fn open_output(output: &Output) -> Res<AudioClient> {
+    let mut client = device_client(Direction::Render, &output.device)?;
+    let (_, min_period) = client.get_device_period().unwrap_or((100_000, 30_000));
+    let buffer = (min_period * 3).max(100_000); // at least 10 ms
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: buffer };
+    client.initialize_client(&format(), Direction::Render, mode, None)?;
+    Ok(client)
+}
+
+fn output_thread(
+    output: Output,
+    mut readers: Vec<RouteReader>,
+    level: Arc<Level>,
+    master_mute: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    t0: Instant,
+) {
+    let _ = initialize_mta();
+    boost_thread();
+    let mut last_err = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        match open_output(&output) {
+            Ok(client) => {
+                last_err.clear();
+                log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
+                if let Err(e) = run_output(&client, &mut readers, &level, &master_mute, &stop) {
+                    log::warn!("Output '{}' stopped: {e}; reopening", output.name);
+                }
+                let _ = client.stop_stream();
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg != last_err {
+                    log::warn!("Output '{}' not ready: {msg}; will keep trying", output.name);
+                    last_err = msg;
+                }
+                // Keep draining so inputs don't pile up stale sound meanwhile.
+                let mut scratch = vec![0.0f32; 4800 * CHANNELS];
+                for r in readers.iter_mut() {
+                    r.mix_into(&mut scratch, 0.0);
+                }
+            }
+        }
+        sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+fn run_output(
+    client: &AudioClient,
+    readers: &mut [RouteReader],
+    level: &Level,
+    master_mute: &AtomicBool,
+    stop: &AtomicBool,
+) -> Res<()> {
+    let event = client.set_get_eventhandle()?;
+    let render = client.get_audiorenderclient()?;
+    let mut mix: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
+    let mut bytes: Vec<u8> = Vec::with_capacity(RATE as usize * CHANNELS * 4);
+    // Start with one buffer of silence so the first event has room to fill.
+    let first = client.get_available_space_in_frames()? as usize;
+    render.write_to_device(&vec![0u8; first * CHANNELS * 4], None)?;
+    client.start_stream()?;
+    while !stop.load(Ordering::Relaxed) {
+        if event.wait_for_event(200).is_err() {
+            // The device may have been unplugged or changed format.
+            return Err("no events from the device".into());
+        }
+        let frames = client.get_available_space_in_frames()? as usize;
+        if frames == 0 {
+            continue;
+        }
+        mix.clear();
+        mix.resize(frames * CHANNELS, 0.0);
+        for r in readers.iter_mut() {
+            r.mix_into(&mut mix, 1.0);
+        }
+        let gain = if master_mute.load(Ordering::Relaxed) { 0.0 } else { level.gain() };
+        dsp::finish(&mut mix, gain);
+        bytes.clear();
+        for s in &mix {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        render.write_to_device(&bytes, None)?;
+    }
+    Ok(())
+}

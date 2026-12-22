@@ -1,0 +1,76 @@
+# FastMixer
+
+A light audio mixer for Windows that is ready a moment after you sign in.
+It mixes microphones, the sound of apps and playback devices, and sends the
+mix to any playback device, including a virtual cable such as VB-Cable.
+
+The main use: **your mic plus your desktop sound in a voice call.**
+
+## Why it starts fast
+
+- The audio engine is a small background process with no window. It opens its
+  streams first, then shows a tray icon. The settings window is a separate
+  process that only starts when you open it.
+- "Start with Windows" uses a Task Scheduler logon task, which runs right at
+  sign-in instead of waiting in Explorer's delayed startup queue. If the task
+  can't be created it falls back to the registry Run key.
+- Devices that aren't ready yet at sign-in are retried every half second.
+- Audio threads run with Windows' "Pro Audio" scheduling (MMCSS).
+
+`%APPDATA%\fastmixer\fastmixer.log` shows how many milliseconds after launch
+each input and output started.
+
+## Setup for calls
+
+1. Install VB-Cable (free, from vb-audio.com) if you don't have it.
+2. Run `fastmixer.exe`. The first run sets up:
+   - **Mic** (Windows default mic) → **Call mic**
+   - **Desktop** (all apps' sound, -6 dB) → **Call mic**
+   - **Call mic** output → `CABLE Input`
+   and turns on Start with Windows.
+3. In your call app (Discord, Zoom, a browser call), choose **CABLE Output**
+   as the microphone.
+
+If people in the call hear themselves, change the Desktop input to
+"One app's sound" and pick the app they should hear (browser, game, music).
+
+If your own desktop sound gets quieter during calls, that's a Windows setting:
+Sound settings → More sound settings → Communications → "Do nothing".
+
+## Inputs
+
+| Kind | What it captures |
+|---|---|
+| Microphone or recording device | Any recording device, or the Windows default |
+| Everything on a playback device | Loopback of what a playback device plays |
+| All apps' sound | Every app except FastMixer itself (Windows 10 2004 or later) |
+| One app's sound | One app and its child processes, by exe name |
+
+Each input has gain, mute and "send to" checkboxes for every output. Each
+output has a device, gain and mute. The tray menu has Mute all outputs,
+Restart audio, Start with Windows and Quit.
+
+## Files
+
+- `%APPDATA%\fastmixer\config.json`: settings. The engine reloads it when it
+  changes; gain and mute changes apply without a restart.
+- `%APPDATA%\fastmixer\fastmixer.log` and `settings.log`.
+
+## Command line
+
+- `fastmixer` start the engine if needed and open the window
+- `fastmixer --background` engine only (used at sign-in)
+- `fastmixer --settings` window only
+
+## Not included yet
+
+- Its own virtual devices (needs a signed Windows driver). Use VB-Cable.
+- EQ, compressor, noise gate, level meters.
+
+## Building
+
+```
+cargo build --release
+```
+CI builds `fastmixer-windows-x64.zip` on every push and attaches it to a
+GitHub release for `v*` tags.
