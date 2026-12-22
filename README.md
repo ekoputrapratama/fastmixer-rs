@@ -23,13 +23,26 @@ each input and output started.
 ## Setup for calls
 
 1. Install VB-Cable (free, from vb-audio.com) if you don't have it.
-2. Run `fastmixer.exe`. The first run sets up:
+2. Run `fastmixer.exe`. If Windows plays to your speakers or headphones,
+   the first run sets up:
    - **Mic** (Windows default mic) → **Call mic**
    - **Desktop** (all apps' sound, -6 dB) → **Call mic**
    - **Call mic** output → `CABLE Input`
    and turns on Start with Windows.
 3. In your call app (Discord, Zoom, a browser call), choose **CABLE Output**
    as the microphone.
+
+### If Windows plays into CABLE Input (Voicemeeter style)
+
+If your Windows default playback device is `CABLE Input`, every app already
+plays into the cable, so the call hears it directly. FastMixer then sets up:
+
+- **Mic** → **Call mic** (`CABLE Input`)
+- **Desktop** (all apps' sound) → **Headphones** (your real playback device)
+
+so you hear your apps through FastMixer. The window shows a yellow banner with
+a "Set up headphones" button if nothing would reach your ears. Set your call
+app's speaker to your headphones, or people in the call will hear themselves.
 
 If people in the call hear themselves, change the Desktop input to
 "One app's sound" and pick the app they should hear (browser, game, music).
@@ -46,7 +59,9 @@ Sound settings → More sound settings → Communications → "Do nothing".
 | All apps' sound | Every app except FastMixer itself (Windows 10 2004 or later) |
 | One app's sound | One app and its child processes, by exe name |
 
-Each input has gain, mute and "send to" checkboxes for every output. Each
+The window shows each input and output as a channel strip with a fader,
+live level meters, a mute button and "send to" buttons for every output.
+Each input has gain, mute and "send to" buttons for every output. Each
 output has a device, gain and mute. The tray menu has Mute all outputs,
 Restart audio, Start with Windows and Quit.
 
@@ -65,7 +80,7 @@ Restart audio, Start with Windows and Quit.
 ## Not included yet
 
 - Its own virtual devices (needs a signed Windows driver). Use VB-Cable.
-- EQ, compressor, noise gate, level meters.
+- EQ, compressor, noise gate.
 
 ## Building
 

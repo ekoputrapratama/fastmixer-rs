@@ -5,6 +5,7 @@
 //! `fastmixer --settings`   open only the settings window
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod config;
 mod dsp;

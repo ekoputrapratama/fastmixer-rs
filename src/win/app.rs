@@ -66,9 +66,10 @@ pub fn run(t0: Instant, background: bool) {
         Some(c) => c,
         None => {
             // Looked up on a helper thread so this thread's COM mode stays free for the tray.
-            let cable = std::thread::spawn(devices::find_cable).join().ok().flatten();
-            log::info!("First run, virtual cable: {cable:?}");
-            let c = Config::call_preset(cable);
+            let c = std::thread::spawn(devices::preset)
+                .join()
+                .unwrap_or_else(|_| Config::call_preset(None));
+            log::info!("First run setup: {:?}", c);
             if let Err(e) = c.save() {
                 log::error!("Could not save first config: {e}");
             }
@@ -215,4 +216,27 @@ fn tray_icon_image() -> Icon {
         }
     }
     Icon::from_rgba(px, n as u32, n as u32).expect("icon")
+}
+
+/// True while the audio engine process is running.
+pub fn engine_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let w: Vec<u16> = ENGINE_MUTEX.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, w.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
+pub fn start_engine() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--background").spawn();
+    }
 }
