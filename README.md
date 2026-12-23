@@ -44,6 +44,12 @@ so you hear your apps through FastMixer. The window shows a yellow banner with
 a "Set up headphones" button if nothing would reach your ears. Set your call
 app's speaker to your headphones, or people in the call will hear themselves.
 
+If you switch the Windows default from `CABLE Input` to your headphones or
+speakers while FastMixer runs, apps play there directly, so FastMixer pauses
+"Desktop → Headphones" on that device instead of playing every sound a second
+time. It picks up again when you switch back to `CABLE Input`. The log shows
+"Paused" and "Resumed" lines when this happens.
+
 If people in the call hear themselves, change the Desktop input to
 "One app's sound" and pick the app they should hear (browser, game, music).
 

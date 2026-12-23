@@ -2,7 +2,7 @@
 //! ring buffer for every input→output send. All streams are opened as 48 kHz
 //! stereo float and Windows converts to and from each device's own format.
 
-use crate::config::{Config, Input, Output, Source};
+use crate::config::{Config, Input, Output, PlaybackDevices, Source};
 use crate::dsp::{self, Level, RouteReader, RouteWriter, CHANNELS, RATE};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +32,9 @@ impl Engine {
             cfg.outputs.iter().map(|o| Arc::new(Level::new(o.gain_db, o.mute))).collect();
 
         let mut writers: Vec<Vec<RouteWriter>> = cfg.inputs.iter().map(|_| Vec::new()).collect();
-        let mut readers: Vec<Vec<RouteReader>> = cfg.outputs.iter().map(|_| Vec::new()).collect();
+        let mut readers: Vec<Vec<Feed>> = cfg.outputs.iter().map(|_| Vec::new()).collect();
+        // Every send, so the watcher can pause the ones that would play a sound twice.
+        let mut sends: Vec<(usize, usize, Arc<AtomicBool>)> = Vec::new();
         for (i, input) in cfg.inputs.iter().enumerate() {
             for (o, output) in cfg.outputs.iter().enumerate() {
                 if !input.send_to.iter().any(|n| n == &output.name) {
@@ -47,12 +49,22 @@ impl Engine {
                     continue;
                 }
                 let (w, r) = dsp::route(cfg.latency_ms);
+                let paused = Arc::new(AtomicBool::new(false));
                 writers[i].push(w);
-                readers[o].push(r);
+                readers[o].push(Feed { reader: r, paused: paused.clone() });
+                sends.push((i, o, paused));
             }
         }
 
         let mut threads = Vec::new();
+        if !sends.is_empty() {
+            // Look at Windows' default device before any sound plays, so a
+            // send that would double the sound never starts. Waits only briefly.
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (c, stop) = (cfg.clone(), stop.clone());
+            threads.push(spawn("default device watch", move || watch_devices(c, sends, stop, ready_tx)));
+            let _ = ready_rx.recv_timeout(Duration::from_millis(300));
+        }
         // Outputs first, so they are ready by the time the first sound arrives.
         for ((output, level), rs) in cfg.outputs.iter().zip(&outputs).zip(readers) {
             if rs.is_empty() {
@@ -100,6 +112,87 @@ impl Engine {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
     std::thread::Builder::new().name(name.to_string()).spawn(f).expect("spawn audio thread")
+}
+
+/// One input's sound waiting to be mixed into an output.
+struct Feed {
+    reader: RouteReader,
+    /// Set while this send would play a sound on a device that already plays
+    /// it (see [PlaybackDevices::plays_twice]). The output keeps reading it,
+    /// silently, so it picks up at once when it's needed again.
+    paused: Arc<AtomicBool>,
+}
+
+impl Feed {
+    fn mix_into(&mut self, out: &mut [f32]) {
+        let gain = if self.paused.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        self.reader.mix_into(out, gain);
+    }
+}
+
+/// Windows' active playback devices and its default one, or None if Windows
+/// can't list them right now.
+fn playback_devices() -> Option<PlaybackDevices> {
+    let en = DeviceEnumerator::new().ok()?;
+    let coll = en.get_device_collection(Direction::Render).ok()?;
+    let mut list = Vec::new();
+    for i in 0..coll.get_nbr_devices().ok()? {
+        let dev = coll.get_device_at_index(i).ok()?;
+        list.push((dev.get_id().ok()?, dev.get_friendlyname().unwrap_or_default()));
+    }
+    let default = en.get_default_device(Direction::Render).ok().and_then(|d| d.get_id().ok());
+    Some(PlaybackDevices { list, default })
+}
+
+/// Pauses and resumes sends as Windows' default playback device changes.
+///
+/// With CABLE Input as the Windows default, apps play into the cable and
+/// "Desktop -> Headphones" is the only way their sound reaches your ears. If
+/// the default is switched to the headphones or speakers themselves, apps
+/// play there directly, and the same send would play every sound a second
+/// time, a few milliseconds late. The send is paused for as long as that lasts.
+fn watch_devices(
+    cfg: Config,
+    sends: Vec<(usize, usize, Arc<AtomicBool>)>,
+    stop: Arc<AtomicBool>,
+    ready: std::sync::mpsc::Sender<()>,
+) {
+    let _ = initialize_mta();
+    let mut last: Option<PlaybackDevices> = None;
+    let mut ready = Some(ready);
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(devs) = playback_devices() {
+            if last.as_ref() != Some(&devs) {
+                let default_name = devs
+                    .default
+                    .as_ref()
+                    .and_then(|id| devs.list.iter().find(|(i, _)| i == id))
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_default();
+                for (i, o, paused) in &sends {
+                    let (input, output) = (&cfg.inputs[*i], &cfg.outputs[*o]);
+                    let twice = devs.plays_twice(input, output);
+                    if paused.swap(twice, Ordering::Relaxed) != twice {
+                        if twice {
+                            log::info!(
+                                "Paused {} -> {}: Windows already plays this sound on '{}'",
+                                input.name,
+                                output.name,
+                                default_name
+                            );
+                        } else {
+                            log::info!("Resumed {} -> {}", input.name, output.name);
+                        }
+                    }
+                }
+                last = Some(devs);
+            }
+        }
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(());
+        }
+        sleep_unless_stopped(&stop, Duration::from_millis(500));
+    }
 }
 
 /// Loopback of a playback device sent back into that same device would echo forever.
@@ -280,7 +373,7 @@ fn open_output(output: &Output) -> Res<AudioClient> {
 
 fn output_thread(
     output: Output,
-    mut readers: Vec<RouteReader>,
+    mut readers: Vec<Feed>,
     level: Arc<Level>,
     master_mute: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -308,7 +401,7 @@ fn output_thread(
                 // Keep draining so inputs don't pile up stale sound meanwhile.
                 let mut scratch = vec![0.0f32; 4800 * CHANNELS];
                 for r in readers.iter_mut() {
-                    r.mix_into(&mut scratch, 0.0);
+                    r.reader.mix_into(&mut scratch, 0.0);
                 }
             }
         }
@@ -318,7 +411,7 @@ fn output_thread(
 
 fn run_output(
     client: &AudioClient,
-    readers: &mut [RouteReader],
+    readers: &mut [Feed],
     level: &Level,
     master_mute: &AtomicBool,
     stop: &AtomicBool,
@@ -343,7 +436,7 @@ fn run_output(
         mix.clear();
         mix.resize(frames * CHANNELS, 0.0);
         for r in readers.iter_mut() {
-            r.mix_into(&mut mix, 1.0);
+            r.mix_into(&mut mix);
         }
         let gain = if master_mute.load(Ordering::Relaxed) { 0.0 } else { level.gain() };
         dsp::finish(&mut mix, gain);

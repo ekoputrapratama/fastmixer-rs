@@ -202,6 +202,45 @@ impl Config {
     }
 }
 
+/// Windows' playback devices as (id, name), in Windows' order, and the id of
+/// the default one. Used to find sends that would play a sound twice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaybackDevices {
+    pub list: Vec<(String, String)>,
+    pub default: Option<String>,
+}
+
+impl PlaybackDevices {
+    /// The id of the device a strip's device name means, matched the way the
+    /// engine opens it: empty = Windows default, else the exact name, else the
+    /// first device whose name contains it.
+    pub fn resolve(&self, name: &str) -> Option<&str> {
+        if name.is_empty() {
+            return self.default.as_deref();
+        }
+        let lower = name.to_lowercase();
+        self.list
+            .iter()
+            .find(|(_, n)| n == name)
+            .or_else(|| self.list.iter().find(|(_, n)| n.to_lowercase().contains(&lower)))
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// True when sending `input` to `output` would play a sound on a device
+    /// that already plays it:
+    /// - apps' sound sent to the device Windows already plays apps on (you
+    ///   would hear every sound twice, the second copy a little late), or
+    /// - a playback device's own sound sent back into it (an echo loop).
+    pub fn plays_twice(&self, input: &Input, output: &Output) -> bool {
+        let Some(out) = self.resolve(&output.device) else { return false };
+        match &input.source {
+            Source::AllApps | Source::App { .. } => self.default.as_deref() == Some(out),
+            Source::PlaybackDevice { device } => self.resolve(device) == Some(out),
+            Source::Mic { .. } => false,
+        }
+    }
+}
+
 /// True for the playback side of a virtual cable (VB-Cable and similar).
 pub fn is_cable(device: &str) -> bool {
     let l = device.to_lowercase();
@@ -275,6 +314,44 @@ mod tests {
         // No cable at all: call output starts muted.
         let c = Config::preset_for(Some("Speakers"), &["Speakers".to_string()]);
         assert!(c.outputs[0].mute);
+    }
+
+    fn devs(default: &str) -> PlaybackDevices {
+        PlaybackDevices {
+            list: vec![
+                ("spk".into(), "Speakers (Realtek(R) Audio)".into()),
+                ("cab".into(), "CABLE Input (VB-Audio Virtual Cable)".into()),
+                ("bt".into(), "Headphones (Soundcore)".into()),
+            ],
+            default: Some(default.into()),
+        }
+    }
+
+    #[test]
+    fn finds_sends_that_play_twice() {
+        let phones = |device: &str| Output { name: "Headphones".into(), device: device.into(), ..Default::default() };
+        let desktop = Input { source: Source::AllApps, ..Default::default() };
+        let app = Input { source: Source::App { exe: "chrome.exe".into() }, ..Default::default() };
+        let mic = Input::default();
+        let speakers = phones("Speakers (Realtek(R) Audio)");
+
+        // Windows plays into the cable: desktop to the speakers is the only copy.
+        let d = devs("cab");
+        assert!(!d.plays_twice(&desktop, &speakers));
+        // Windows default switched to the speakers: apps already play there.
+        let d = devs("spk");
+        assert!(d.plays_twice(&desktop, &speakers));
+        assert!(d.plays_twice(&app, &speakers));
+        assert!(d.plays_twice(&desktop, &phones("Speakers"))); // partial name
+        assert!(d.plays_twice(&desktop, &phones(""))); // follows the default
+        assert!(!d.plays_twice(&desktop, &phones("Headphones (Soundcore)")));
+        assert!(!d.plays_twice(&mic, &speakers));
+        // Loopback of the default device sent to that device by name.
+        let loop_default = Input { source: Source::PlaybackDevice { device: String::new() }, ..Default::default() };
+        assert!(d.plays_twice(&loop_default, &speakers));
+        assert!(!d.plays_twice(&loop_default, &phones("CABLE Input")));
+        // A device that isn't there can't play anything twice.
+        assert!(!d.plays_twice(&desktop, &phones("USB DAC")));
     }
 
     #[test]
