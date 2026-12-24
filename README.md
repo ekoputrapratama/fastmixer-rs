@@ -99,7 +99,10 @@ Restart audio, Start with Windows and Quit.
    once the certificate is trusted on that PC.
 3. CI builds the same package on every push. With the repo secrets
    `MSIX_CERTIFICATE` (base64 of a .pfx) and `MSIX_CERTIFICATE_PASSWORD` it
-   signs it, and `v*` tags attach it to the GitHub release.
+   makes only the signed `fastmixer.msix`; without them, only the unsigned
+   Store copy. `v*` tags set the version from the tag (`v0.2.0` → 0.2.0.0)
+   and attach the package to the GitHub release. The certificate's subject
+   must equal `publisher` in `identity.json`, or Windows won't install it.
 
 In the Store version, Start with Windows uses the package's startup task
 (listed in Windows Settings → Apps → Startup) and is off until you turn it
