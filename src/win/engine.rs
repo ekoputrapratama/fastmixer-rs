@@ -102,10 +102,29 @@ impl Engine {
         true
     }
 
+    /// Stops every audio thread. A thread stuck inside Windows (opening a
+    /// device that is still connecting can block for a long time) is left to
+    /// finish on its own after a short wait, so it can't freeze the tray menu
+    /// or the next engine start.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads {
-            let _ = t.join();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut threads = self.threads;
+        while !threads.is_empty() && Instant::now() < deadline {
+            let (done, running): (Vec<_>, Vec<_>) = threads.into_iter().partition(|t| t.is_finished());
+            for t in done {
+                let _ = t.join();
+            }
+            threads = running;
+            if !threads.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for t in threads {
+            log::warn!(
+                "Audio thread '{}' did not stop in time (stuck in Windows); leaving it to end on its own",
+                t.thread().name().unwrap_or("?")
+            );
         }
     }
 }
@@ -137,8 +156,10 @@ fn playback_devices() -> Option<PlaybackDevices> {
     let coll = en.get_device_collection(Direction::Render).ok()?;
     let mut list = Vec::new();
     for i in 0..coll.get_nbr_devices().ok()? {
-        let dev = coll.get_device_at_index(i).ok()?;
-        list.push((dev.get_id().ok()?, dev.get_friendlyname().unwrap_or_default()));
+        // Skip a device Windows can't describe yet instead of giving up on all.
+        let Ok(dev) = coll.get_device_at_index(i) else { continue };
+        let Ok(id) = dev.get_id() else { continue };
+        list.push((id, dev.get_friendlyname().unwrap_or_default()));
     }
     let default = en.get_default_device(Direction::Render).ok().and_then(|d| d.get_id().ok());
     Some(PlaybackDevices { list, default })
@@ -222,19 +243,48 @@ fn device_client(direction: Direction, name: &str) -> Res<AudioClient> {
     let en = DeviceEnumerator::new()?;
     let coll = en.get_device_collection(direction)?;
     let mut partial = None;
+    let mut present = Vec::new();
     for i in 0..coll.get_nbr_devices()? {
-        let dev = coll.get_device_at_index(i)?;
-        let fname = dev.get_friendlyname()?;
+        // One device in an odd state (common right after sign-in) shouldn't
+        // stop us from finding the others.
+        let Ok(dev) = coll.get_device_at_index(i) else { continue };
+        let Ok(fname) = dev.get_friendlyname() else { continue };
         if fname == name {
             return Ok(dev.get_iaudioclient()?);
         }
         if partial.is_none() && fname.to_lowercase().contains(&name.to_lowercase()) {
             partial = Some(dev);
         }
+        present.push(fname);
     }
     match partial {
         Some(dev) => Ok(dev.get_iaudioclient()?),
-        None => Err(format!("device not found: {name}").into()),
+        // The device list is part of the message, so the log shows it again
+        // whenever a device comes or goes.
+        None => Err(format!("'{name}' is not connected (connected now: {})", present.join(", ")).into()),
+    }
+}
+
+/// Runs `f` (opening a device), and notes in the log when Windows took long.
+fn timed<T>(what: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
+    let start = Instant::now();
+    let out = f();
+    let ms = start.elapsed().as_millis();
+    if ms >= 1000 {
+        log::warn!("Opening {what} took {ms} ms");
+    }
+    out
+}
+
+/// Runs one try at opening and running a strip, catching a crash so one
+/// device can never stop the others or the whole mixer. Returns false if it crashed.
+fn guarded(what: &str, f: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => true,
+        Err(_) => {
+            log::error!("{what} crashed (details above); trying again");
+            false
+        }
     }
 }
 
@@ -282,6 +332,8 @@ fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, 
     let _ = initialize_mta();
     boost_thread();
     let mut last_err = String::new();
+    log::info!("Input '{}': opening {:?}", input.name, input.source);
+    let what = format!("input '{}'", input.name);
     while !stop.load(Ordering::Relaxed) {
         // A muted input lets go of its device, so a Bluetooth headset can
         // leave call mode and other apps get the mic to themselves.
@@ -289,30 +341,44 @@ fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, 
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        match open_input(&input) {
-            Ok(opened) => {
-                last_err.clear();
-                log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
-                match run_input(&opened, &mut writers, &level, &stop) {
-                    Err(e) => log::warn!("Input '{}' stopped: {e}; reopening", input.name),
-                    Ok(()) if level.is_muted() => {
-                        log::info!("Input '{}' muted, device released", input.name);
-                        let _ = opened.client.stop_stream();
-                        continue;
-                    }
-                    Ok(()) => {}
-                }
-                let _ = opened.client.stop_stream();
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if msg != last_err {
-                    log::warn!("Input '{}' not ready: {msg}; will keep trying", input.name);
-                    last_err = msg;
-                }
-            }
+        if !guarded(&what, || input_once(&input, &mut writers, &level, &stop, t0, &mut last_err)) {
+            last_err.clear();
+        }
+        // Just muted: go straight back to waiting for unmute.
+        if level.is_muted() {
+            continue;
         }
         sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+/// One try at opening an input and running it until it stops.
+fn input_once(
+    input: &Input,
+    writers: &mut [RouteWriter],
+    level: &Level,
+    stop: &AtomicBool,
+    t0: Instant,
+    last_err: &mut String,
+) {
+    match timed(&format!("input '{}'", input.name), || open_input(input)) {
+        Ok(opened) => {
+            last_err.clear();
+            log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
+            match run_input(&opened, writers, level, stop) {
+                Err(e) => log::warn!("Input '{}' stopped: {e}; reopening", input.name),
+                Ok(()) if level.is_muted() => log::info!("Input '{}' muted, device released", input.name),
+                Ok(()) => {}
+            }
+            let _ = opened.client.stop_stream();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg != *last_err {
+                log::warn!("Input '{}' not ready: {msg}; will keep trying", input.name);
+                *last_err = msg;
+            }
+        }
     }
 }
 
@@ -382,30 +448,52 @@ fn output_thread(
     let _ = initialize_mta();
     boost_thread();
     let mut last_err = String::new();
+    log::info!("Output '{}': opening '{}'", output.name, output.device);
+    let what = format!("output '{}'", output.name);
     while !stop.load(Ordering::Relaxed) {
-        match open_output(&output) {
-            Ok(client) => {
-                last_err.clear();
-                log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
-                if let Err(e) = run_output(&client, &mut readers, &level, &master_mute, &stop) {
-                    log::warn!("Output '{}' stopped: {e}; reopening", output.name);
-                }
-                let _ = client.stop_stream();
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if msg != last_err {
-                    log::warn!("Output '{}' not ready: {msg}; will keep trying", output.name);
-                    last_err = msg;
-                }
-                // Keep draining so inputs don't pile up stale sound meanwhile.
-                let mut scratch = vec![0.0f32; 4800 * CHANNELS];
-                for r in readers.iter_mut() {
-                    r.reader.mix_into(&mut scratch, 0.0);
-                }
-            }
+        if !guarded(&what, || {
+            output_once(&output, &mut readers, &level, &master_mute, &stop, t0, &mut last_err)
+        }) {
+            last_err.clear();
         }
         sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+/// One try at opening an output and playing to it until it stops.
+fn output_once(
+    output: &Output,
+    readers: &mut [Feed],
+    level: &Level,
+    master_mute: &AtomicBool,
+    stop: &AtomicBool,
+    t0: Instant,
+    last_err: &mut String,
+) {
+    match timed(&format!("output '{}'", output.name), || open_output(output)) {
+        Ok(client) => {
+            last_err.clear();
+            log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
+            if let Err(e) = run_output(&client, readers, level, master_mute, stop) {
+                log::warn!("Output '{}' stopped: {e}; reopening", output.name);
+            }
+            let _ = client.stop_stream();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg != *last_err {
+                log::warn!(
+                    "Output '{}' not ready: {msg}; it starts by itself once the device is there",
+                    output.name
+                );
+                *last_err = msg;
+            }
+            // Keep draining so inputs don't pile up stale sound meanwhile.
+            let mut scratch = vec![0.0f32; 4800 * CHANNELS];
+            for r in readers.iter_mut() {
+                r.reader.mix_into(&mut scratch, 0.0);
+            }
+        }
     }
 }
 
