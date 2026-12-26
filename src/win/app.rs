@@ -84,7 +84,9 @@ pub fn run(t0: Instant, background: bool) {
     let mut mtime = config_mtime();
     log::info!("Engine up {} ms after launch", t0.elapsed().as_millis());
 
-    if first_run {
+    // The Store version leaves this to you (Microsoft's rules); the plain
+    // download turns it on, since starting at sign-in is its whole point.
+    if first_run && !startup::is_packaged() {
         let note = startup::enable();
         log::info!("First run: {note}");
     }

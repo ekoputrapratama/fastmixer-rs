@@ -266,8 +266,14 @@ fn engine_running() -> bool {
 }
 
 pub fn run() {
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../windows/msix/Assets/Square44x44Logo.targetsize-256_altform-unplated.png"
+    )) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title(crate::WINDOW_TITLE)
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([640.0, 480.0]),

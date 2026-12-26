@@ -17,6 +17,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Use the tag as the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: sed -i "0,/^version = .*/s//version = \"${GITHUB_REF_NAME#v}\"/" Cargo.toml
       - name: Test
         run: cargo test --release
       - name: Build
@@ -32,8 +36,44 @@ jobs:
         with:
           name: fastmixer-windows-x64
           path: fastmixer-windows-x64.zip
+      # Signed with the MSIX_CERTIFICATE secret (a base64 .pfx) when it is set,
+      # otherwise an unsigned package for uploading to the Store.
+      - name: MSIX package
+        shell: pwsh
+        env:
+          MSIX_CERTIFICATE: ${{ secrets.MSIX_CERTIFICATE }}
+          MSIX_CERTIFICATE_PASSWORD: ${{ secrets.MSIX_CERTIFICATE_PASSWORD }}
+        run: |
+          if ($env:MSIX_CERTIFICATE) {
+            $cert = Join-Path $env:RUNNER_TEMP "msix.pfx"
+            [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:MSIX_CERTIFICATE))
+            try {
+              ./tools/make_msix.ps1 -Exe target/release/fastmixer.exe -OutDir msix `
+                -CertPath $cert -CertPassword "$env:MSIX_CERTIFICATE_PASSWORD"
+            } finally {
+              Remove-Item $cert -Force
+            }
+          } else {
+            ./tools/make_msix.ps1 -Exe target/release/fastmixer.exe -OutDir msix
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastmixer-windows-x64-msix
+          path: msix/
+      - name: Name release files
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (Test-Path msix/fastmixer.msix) {
+            Copy-Item msix/fastmixer.msix "fastmixer-$tag-windows-x64.msix"
+          } else {
+            Copy-Item msix/fastmixer-store.msix "fastmixer-$tag-store.msix"
+          }
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: fastmixer-windows-x64.zip
+          files: |
+            fastmixer-windows-x64.zip
+            fastmixer-*.msix

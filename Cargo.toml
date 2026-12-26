@@ -15,6 +15,7 @@ simplelog = "0.12.2"
 [target."cfg(windows)".dependencies]
 tray-icon = "0.28.0"
 wasapi = "0.28.0"
+windows = { version = "0.62", features = ["ApplicationModel", "ApplicationModel_Activation", "Foundation", "Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_Com"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -28,3 +29,6 @@ windows-sys = { version = "0.101.0", features = [
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+embed-resource = "3.0.12"
