@@ -218,12 +218,8 @@ impl PlaybackDevices {
         if name.is_empty() {
             return self.default.as_deref();
         }
-        let lower = name.to_lowercase();
-        self.list
-            .iter()
-            .find(|(_, n)| n == name)
-            .or_else(|| self.list.iter().find(|(_, n)| n.to_lowercase().contains(&lower)))
-            .map(|(id, _)| id.as_str())
+        let (i, _) = best_device(name, self.list.iter().map(|(_, n)| n.as_str()))?;
+        Some(self.list[i].0.as_str())
     }
 
     /// True when sending `input` to `output` would play a sound on a device
@@ -239,6 +235,66 @@ impl PlaybackDevices {
             Source::Mic { .. } => false,
         }
     }
+}
+
+/// How well a device name Windows reports fits the name saved in a strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameMatch {
+    /// Only contains the saved name, so it may be another device (e.g. the
+    /// headphones while the speakers are off). Kept only until a better one shows up.
+    Loose,
+    /// The same device under the number Windows adds when it is plugged into
+    /// another port: "Speakers (2- USB Audio)" for "Speakers (USB Audio)".
+    Renumbered,
+    Exact,
+}
+
+/// Lowercase, without Windows' "2- " style numbering.
+fn plain_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while let Some(c) = rest.chars().next() {
+        let at_start = out.is_empty() || out.ends_with('(');
+        if at_start && c.is_ascii_digit() {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if rest[digits..].starts_with("- ") {
+                rest = &rest[digits + 2..];
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+pub fn name_match(saved: &str, actual: &str) -> Option<NameMatch> {
+    if saved == actual {
+        return Some(NameMatch::Exact);
+    }
+    let (saved, actual) = (plain_name(saved), plain_name(actual));
+    if saved == actual {
+        Some(NameMatch::Renumbered)
+    } else if actual.contains(&saved) {
+        Some(NameMatch::Loose)
+    } else {
+        None
+    }
+}
+
+/// The index of the device that best fits `saved`, and how well. The first
+/// one wins a tie, as Windows lists them.
+pub fn best_device<'a>(saved: &str, names: impl Iterator<Item = &'a str>) -> Option<(usize, NameMatch)> {
+    let mut best: Option<(usize, NameMatch)> = None;
+    for (i, n) in names.enumerate() {
+        if let Some(m) = name_match(saved, n) {
+            if best.is_none_or(|(_, b)| m > b) {
+                best = Some((i, m));
+            }
+        }
+    }
+    best
 }
 
 /// True for the playback side of a virtual cable (VB-Cable and similar).
@@ -352,6 +408,21 @@ mod tests {
         assert!(!d.plays_twice(&loop_default, &phones("CABLE Input")));
         // A device that isn't there can't play anything twice.
         assert!(!d.plays_twice(&desktop, &phones("USB DAC")));
+    }
+
+    #[test]
+    fn matches_device_names() {
+        assert_eq!(name_match("Speakers (USB Audio)", "Speakers (USB Audio)"), Some(NameMatch::Exact));
+        assert_eq!(name_match("Speakers (USB Audio)", "Speakers (2- USB Audio)"), Some(NameMatch::Renumbered));
+        assert_eq!(name_match("Speakers (3- USB Audio)", "Speakers (USB Audio)"), Some(NameMatch::Renumbered));
+        assert_eq!(name_match("Speakers", "Speakers (Realtek(R) Audio)"), Some(NameMatch::Loose));
+        assert_eq!(name_match("Speakers (USB Audio)", "Headphones (Realtek(R) Audio)"), None);
+        assert_eq!(plain_name("Speakers (2- USB Audio 5.1)"), "speakers (usb audio 5.1)");
+        // The speakers win over a looser match as soon as they are there.
+        let names = ["Headphones (Speakers Hub)", "Speakers Hub"];
+        assert_eq!(best_device("Speakers Hub", names.into_iter()), Some((1, NameMatch::Exact)));
+        assert_eq!(best_device("Speakers Hub", names[..1].iter().copied()), Some((0, NameMatch::Loose)));
+        assert_eq!(best_device("USB DAC", names.into_iter()), None);
     }
 
     #[test]

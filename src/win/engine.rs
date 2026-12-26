@@ -2,7 +2,7 @@
 //! ring buffer for every input→output send. All streams are opened as 48 kHz
 //! stereo float and Windows converts to and from each device's own format.
 
-use crate::config::{Config, Input, Output, PlaybackDevices, Source};
+use crate::config::{best_device, Config, Input, NameMatch, Output, PlaybackDevices, Source};
 use crate::dsp::{self, Level, RouteReader, RouteWriter, CHANNELS, RATE};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -235,34 +235,46 @@ fn boost_thread() {
     }
 }
 
-fn device_client(direction: Direction, name: &str) -> Res<AudioClient> {
+/// Opens the device a strip names, and says how well the name fit (see [NameMatch]).
+fn device_client(direction: Direction, name: &str) -> Res<(AudioClient, NameMatch)> {
     if name.is_empty() {
         // Follows the Windows default device when it changes.
-        return Ok(AudioClient::new_default_device_client(direction)?);
+        return Ok((AudioClient::new_default_device_client(direction)?, NameMatch::Exact));
     }
     let en = DeviceEnumerator::new()?;
     let coll = en.get_device_collection(direction)?;
-    let mut partial = None;
-    let mut present = Vec::new();
+    let mut devs = Vec::new();
     for i in 0..coll.get_nbr_devices()? {
         // One device in an odd state (common right after sign-in) shouldn't
         // stop us from finding the others.
         let Ok(dev) = coll.get_device_at_index(i) else { continue };
         let Ok(fname) = dev.get_friendlyname() else { continue };
-        if fname == name {
-            return Ok(dev.get_iaudioclient()?);
-        }
-        if partial.is_none() && fname.to_lowercase().contains(&name.to_lowercase()) {
-            partial = Some(dev);
-        }
-        present.push(fname);
+        devs.push((dev, fname));
     }
-    match partial {
-        Some(dev) => Ok(dev.get_iaudioclient()?),
+    match best_device(name, devs.iter().map(|(_, n)| n.as_str())) {
+        Some((i, m)) => {
+            if m != NameMatch::Exact {
+                log::info!("'{name}' is not there by that exact name; using '{}' ({m:?})", devs[i].1);
+            }
+            Ok((devs[i].0.get_iaudioclient()?, m))
+        }
         // The device list is part of the message, so the log shows it again
         // whenever a device comes or goes.
-        None => Err(format!("'{name}' is not connected (connected now: {})", present.join(", ")).into()),
+        None => {
+            let present: Vec<&str> = devs.iter().map(|(_, n)| n.as_str()).collect();
+            Err(format!("'{name}' is not connected (connected now: {})", present.join(", ")).into())
+        }
     }
+}
+
+/// How well the best device for `name` fits right now, if any is there.
+fn best_match_now(direction: Direction, name: &str) -> Option<NameMatch> {
+    let en = DeviceEnumerator::new().ok()?;
+    let coll = en.get_device_collection(direction).ok()?;
+    let names: Vec<String> = (0..coll.get_nbr_devices().ok()?)
+        .filter_map(|i| coll.get_device_at_index(i).ok()?.get_friendlyname().ok())
+        .collect();
+    best_device(name, names.iter().map(|n| n.as_str())).map(|(_, m)| m)
 }
 
 /// Runs `f` (opening a device), and notes in the log when Windows took long.
@@ -310,9 +322,9 @@ struct OpenedInput {
 fn open_input(input: &Input) -> Res<OpenedInput> {
     let fmt = format();
     let (mut client, app_pid, buffer) = match &input.source {
-        Source::Mic { device } => (device_client(Direction::Capture, device)?, None, 200_000),
+        Source::Mic { device } => (device_client(Direction::Capture, device)?.0, None, 200_000),
         // A render device opened for capture = loopback of what it plays.
-        Source::PlaybackDevice { device } => (device_client(Direction::Render, device)?, None, 200_000),
+        Source::PlaybackDevice { device } => (device_client(Direction::Render, device)?.0, None, 200_000),
         Source::AllApps => {
             // Exclude our own process tree, so the mixer never hears itself.
             let me = std::process::id();
@@ -428,13 +440,13 @@ fn run_input(opened: &OpenedInput, writers: &mut [RouteWriter], level: &Level, s
 
 // ---------- outputs ----------
 
-fn open_output(output: &Output) -> Res<AudioClient> {
-    let mut client = device_client(Direction::Render, &output.device)?;
+fn open_output(output: &Output) -> Res<(AudioClient, NameMatch)> {
+    let (mut client, fit) = device_client(Direction::Render, &output.device)?;
     let (_, min_period) = client.get_device_period().unwrap_or((100_000, 30_000));
     let buffer = (min_period * 3).max(100_000); // at least 10 ms
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: buffer };
     client.initialize_client(&format(), Direction::Render, mode, None)?;
-    Ok(client)
+    Ok((client, fit))
 }
 
 fn output_thread(
@@ -471,10 +483,12 @@ fn output_once(
     last_err: &mut String,
 ) {
     match timed(&format!("output '{}'", output.name), || open_output(output)) {
-        Ok(client) => {
+        Ok((client, fit)) => {
             last_err.clear();
             log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
-            if let Err(e) = run_output(&client, readers, level, master_mute, stop) {
+            // Playing on a stand-in: move over once the real device turns up.
+            let recheck = (fit == NameMatch::Loose).then_some(output.device.as_str());
+            if let Err(e) = run_output(&client, readers, level, master_mute, stop, recheck) {
                 log::warn!("Output '{}' stopped: {e}; reopening", output.name);
             }
             let _ = client.stop_stream();
@@ -503,9 +517,11 @@ fn run_output(
     level: &Level,
     master_mute: &AtomicBool,
     stop: &AtomicBool,
+    recheck: Option<&str>,
 ) -> Res<()> {
     let event = client.set_get_eventhandle()?;
     let render = client.get_audiorenderclient()?;
+    let mut last_check = Instant::now();
     let mut mix: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
     let mut bytes: Vec<u8> = Vec::with_capacity(RATE as usize * CHANNELS * 4);
     // Start with one buffer of silence so the first event has room to fill.
@@ -516,6 +532,14 @@ fn run_output(
         if event.wait_for_event(1000).is_err() {
             // The device may have been unplugged or changed format.
             return Err("no events from the device".into());
+        }
+        if let Some(name) = recheck {
+            if last_check.elapsed() > Duration::from_secs(2) {
+                last_check = Instant::now();
+                if best_match_now(Direction::Render, name).is_some_and(|m| m > NameMatch::Loose) {
+                    return Err(format!("'{name}' is connected now; moving to it").into());
+                }
+            }
         }
         let frames = client.get_available_space_in_frames()? as usize;
         if frames == 0 {
