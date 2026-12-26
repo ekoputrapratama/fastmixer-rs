@@ -2,7 +2,7 @@
 //! ring buffer for every input→output send. All streams are opened as 48 kHz
 //! stereo float and Windows converts to and from each device's own format.
 
-use crate::config::{Config, Input, Output, PlaybackDevices, Source};
+use crate::config::{best_device, Config, Input, NameMatch, Output, PlaybackDevices, Source};
 use crate::dsp::{self, Level, RouteReader, RouteWriter, CHANNELS, RATE};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,10 +102,29 @@ impl Engine {
         true
     }
 
+    /// Stops every audio thread. A thread stuck inside Windows (opening a
+    /// device that is still connecting can block for a long time) is left to
+    /// finish on its own after a short wait, so it can't freeze the tray menu
+    /// or the next engine start.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads {
-            let _ = t.join();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut threads = self.threads;
+        while !threads.is_empty() && Instant::now() < deadline {
+            let (done, running): (Vec<_>, Vec<_>) = threads.into_iter().partition(|t| t.is_finished());
+            for t in done {
+                let _ = t.join();
+            }
+            threads = running;
+            if !threads.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for t in threads {
+            log::warn!(
+                "Audio thread '{}' did not stop in time (stuck in Windows); leaving it to end on its own",
+                t.thread().name().unwrap_or("?")
+            );
         }
     }
 }
@@ -137,8 +156,10 @@ fn playback_devices() -> Option<PlaybackDevices> {
     let coll = en.get_device_collection(Direction::Render).ok()?;
     let mut list = Vec::new();
     for i in 0..coll.get_nbr_devices().ok()? {
-        let dev = coll.get_device_at_index(i).ok()?;
-        list.push((dev.get_id().ok()?, dev.get_friendlyname().unwrap_or_default()));
+        // Skip a device Windows can't describe yet instead of giving up on all.
+        let Ok(dev) = coll.get_device_at_index(i) else { continue };
+        let Ok(id) = dev.get_id() else { continue };
+        list.push((id, dev.get_friendlyname().unwrap_or_default()));
     }
     let default = en.get_default_device(Direction::Render).ok().and_then(|d| d.get_id().ok());
     Some(PlaybackDevices { list, default })
@@ -214,27 +235,68 @@ fn boost_thread() {
     }
 }
 
-fn device_client(direction: Direction, name: &str) -> Res<AudioClient> {
+/// Opens the device a strip names, and says how well the name fit (see [NameMatch]).
+fn device_client(direction: Direction, name: &str) -> Res<(AudioClient, NameMatch)> {
     if name.is_empty() {
         // Follows the Windows default device when it changes.
-        return Ok(AudioClient::new_default_device_client(direction)?);
+        return Ok((AudioClient::new_default_device_client(direction)?, NameMatch::Exact));
     }
     let en = DeviceEnumerator::new()?;
     let coll = en.get_device_collection(direction)?;
-    let mut partial = None;
+    let mut devs = Vec::new();
     for i in 0..coll.get_nbr_devices()? {
-        let dev = coll.get_device_at_index(i)?;
-        let fname = dev.get_friendlyname()?;
-        if fname == name {
-            return Ok(dev.get_iaudioclient()?);
+        // One device in an odd state (common right after sign-in) shouldn't
+        // stop us from finding the others.
+        let Ok(dev) = coll.get_device_at_index(i) else { continue };
+        let Ok(fname) = dev.get_friendlyname() else { continue };
+        devs.push((dev, fname));
+    }
+    match best_device(name, devs.iter().map(|(_, n)| n.as_str())) {
+        Some((i, m)) => {
+            if m != NameMatch::Exact {
+                log::info!("'{name}' is not there by that exact name; using '{}' ({m:?})", devs[i].1);
+            }
+            Ok((devs[i].0.get_iaudioclient()?, m))
         }
-        if partial.is_none() && fname.to_lowercase().contains(&name.to_lowercase()) {
-            partial = Some(dev);
+        // The device list is part of the message, so the log shows it again
+        // whenever a device comes or goes.
+        None => {
+            let present: Vec<&str> = devs.iter().map(|(_, n)| n.as_str()).collect();
+            Err(format!("'{name}' is not connected (connected now: {})", present.join(", ")).into())
         }
     }
-    match partial {
-        Some(dev) => Ok(dev.get_iaudioclient()?),
-        None => Err(format!("device not found: {name}").into()),
+}
+
+/// How well the best device for `name` fits right now, if any is there.
+fn best_match_now(direction: Direction, name: &str) -> Option<NameMatch> {
+    let en = DeviceEnumerator::new().ok()?;
+    let coll = en.get_device_collection(direction).ok()?;
+    let names: Vec<String> = (0..coll.get_nbr_devices().ok()?)
+        .filter_map(|i| coll.get_device_at_index(i).ok()?.get_friendlyname().ok())
+        .collect();
+    best_device(name, names.iter().map(|n| n.as_str())).map(|(_, m)| m)
+}
+
+/// Runs `f` (opening a device), and notes in the log when Windows took long.
+fn timed<T>(what: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
+    let start = Instant::now();
+    let out = f();
+    let ms = start.elapsed().as_millis();
+    if ms >= 1000 {
+        log::warn!("Opening {what} took {ms} ms");
+    }
+    out
+}
+
+/// Runs one try at opening and running a strip, catching a crash so one
+/// device can never stop the others or the whole mixer. Returns false if it crashed.
+fn guarded(what: &str, f: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => true,
+        Err(_) => {
+            log::error!("{what} crashed (details above); trying again");
+            false
+        }
     }
 }
 
@@ -260,9 +322,9 @@ struct OpenedInput {
 fn open_input(input: &Input) -> Res<OpenedInput> {
     let fmt = format();
     let (mut client, app_pid, buffer) = match &input.source {
-        Source::Mic { device } => (device_client(Direction::Capture, device)?, None, 200_000),
+        Source::Mic { device } => (device_client(Direction::Capture, device)?.0, None, 200_000),
         // A render device opened for capture = loopback of what it plays.
-        Source::PlaybackDevice { device } => (device_client(Direction::Render, device)?, None, 200_000),
+        Source::PlaybackDevice { device } => (device_client(Direction::Render, device)?.0, None, 200_000),
         Source::AllApps => {
             // Exclude our own process tree, so the mixer never hears itself.
             let me = std::process::id();
@@ -282,6 +344,8 @@ fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, 
     let _ = initialize_mta();
     boost_thread();
     let mut last_err = String::new();
+    log::info!("Input '{}': opening {:?}", input.name, input.source);
+    let what = format!("input '{}'", input.name);
     while !stop.load(Ordering::Relaxed) {
         // A muted input lets go of its device, so a Bluetooth headset can
         // leave call mode and other apps get the mic to themselves.
@@ -289,30 +353,44 @@ fn input_thread(input: Input, mut writers: Vec<RouteWriter>, level: Arc<Level>, 
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        match open_input(&input) {
-            Ok(opened) => {
-                last_err.clear();
-                log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
-                match run_input(&opened, &mut writers, &level, &stop) {
-                    Err(e) => log::warn!("Input '{}' stopped: {e}; reopening", input.name),
-                    Ok(()) if level.is_muted() => {
-                        log::info!("Input '{}' muted, device released", input.name);
-                        let _ = opened.client.stop_stream();
-                        continue;
-                    }
-                    Ok(()) => {}
-                }
-                let _ = opened.client.stop_stream();
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if msg != last_err {
-                    log::warn!("Input '{}' not ready: {msg}; will keep trying", input.name);
-                    last_err = msg;
-                }
-            }
+        if !guarded(&what, || input_once(&input, &mut writers, &level, &stop, t0, &mut last_err)) {
+            last_err.clear();
+        }
+        // Just muted: go straight back to waiting for unmute.
+        if level.is_muted() {
+            continue;
         }
         sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+/// One try at opening an input and running it until it stops.
+fn input_once(
+    input: &Input,
+    writers: &mut [RouteWriter],
+    level: &Level,
+    stop: &AtomicBool,
+    t0: Instant,
+    last_err: &mut String,
+) {
+    match timed(&format!("input '{}'", input.name), || open_input(input)) {
+        Ok(opened) => {
+            last_err.clear();
+            log::info!("Input '{}' running ({} ms after launch)", input.name, t0.elapsed().as_millis());
+            match run_input(&opened, writers, level, stop) {
+                Err(e) => log::warn!("Input '{}' stopped: {e}; reopening", input.name),
+                Ok(()) if level.is_muted() => log::info!("Input '{}' muted, device released", input.name),
+                Ok(()) => {}
+            }
+            let _ = opened.client.stop_stream();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg != *last_err {
+                log::warn!("Input '{}' not ready: {msg}; will keep trying", input.name);
+                *last_err = msg;
+            }
+        }
     }
 }
 
@@ -362,13 +440,13 @@ fn run_input(opened: &OpenedInput, writers: &mut [RouteWriter], level: &Level, s
 
 // ---------- outputs ----------
 
-fn open_output(output: &Output) -> Res<AudioClient> {
-    let mut client = device_client(Direction::Render, &output.device)?;
+fn open_output(output: &Output) -> Res<(AudioClient, NameMatch)> {
+    let (mut client, fit) = device_client(Direction::Render, &output.device)?;
     let (_, min_period) = client.get_device_period().unwrap_or((100_000, 30_000));
     let buffer = (min_period * 3).max(100_000); // at least 10 ms
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: buffer };
     client.initialize_client(&format(), Direction::Render, mode, None)?;
-    Ok(client)
+    Ok((client, fit))
 }
 
 fn output_thread(
@@ -382,30 +460,54 @@ fn output_thread(
     let _ = initialize_mta();
     boost_thread();
     let mut last_err = String::new();
+    log::info!("Output '{}': opening '{}'", output.name, output.device);
+    let what = format!("output '{}'", output.name);
     while !stop.load(Ordering::Relaxed) {
-        match open_output(&output) {
-            Ok(client) => {
-                last_err.clear();
-                log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
-                if let Err(e) = run_output(&client, &mut readers, &level, &master_mute, &stop) {
-                    log::warn!("Output '{}' stopped: {e}; reopening", output.name);
-                }
-                let _ = client.stop_stream();
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if msg != last_err {
-                    log::warn!("Output '{}' not ready: {msg}; will keep trying", output.name);
-                    last_err = msg;
-                }
-                // Keep draining so inputs don't pile up stale sound meanwhile.
-                let mut scratch = vec![0.0f32; 4800 * CHANNELS];
-                for r in readers.iter_mut() {
-                    r.reader.mix_into(&mut scratch, 0.0);
-                }
-            }
+        if !guarded(&what, || {
+            output_once(&output, &mut readers, &level, &master_mute, &stop, t0, &mut last_err)
+        }) {
+            last_err.clear();
         }
         sleep_unless_stopped(&stop, RETRY);
+    }
+}
+
+/// One try at opening an output and playing to it until it stops.
+fn output_once(
+    output: &Output,
+    readers: &mut [Feed],
+    level: &Level,
+    master_mute: &AtomicBool,
+    stop: &AtomicBool,
+    t0: Instant,
+    last_err: &mut String,
+) {
+    match timed(&format!("output '{}'", output.name), || open_output(output)) {
+        Ok((client, fit)) => {
+            last_err.clear();
+            log::info!("Output '{}' running ({} ms after launch)", output.name, t0.elapsed().as_millis());
+            // Playing on a stand-in: move over once the real device turns up.
+            let recheck = (fit == NameMatch::Loose).then_some(output.device.as_str());
+            if let Err(e) = run_output(&client, readers, level, master_mute, stop, recheck) {
+                log::warn!("Output '{}' stopped: {e}; reopening", output.name);
+            }
+            let _ = client.stop_stream();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg != *last_err {
+                log::warn!(
+                    "Output '{}' not ready: {msg}; it starts by itself once the device is there",
+                    output.name
+                );
+                *last_err = msg;
+            }
+            // Keep draining so inputs don't pile up stale sound meanwhile.
+            let mut scratch = vec![0.0f32; 4800 * CHANNELS];
+            for r in readers.iter_mut() {
+                r.reader.mix_into(&mut scratch, 0.0);
+            }
+        }
     }
 }
 
@@ -415,9 +517,11 @@ fn run_output(
     level: &Level,
     master_mute: &AtomicBool,
     stop: &AtomicBool,
+    recheck: Option<&str>,
 ) -> Res<()> {
     let event = client.set_get_eventhandle()?;
     let render = client.get_audiorenderclient()?;
+    let mut last_check = Instant::now();
     let mut mix: Vec<f32> = Vec::with_capacity(RATE as usize * CHANNELS);
     let mut bytes: Vec<u8> = Vec::with_capacity(RATE as usize * CHANNELS * 4);
     // Start with one buffer of silence so the first event has room to fill.
@@ -428,6 +532,14 @@ fn run_output(
         if event.wait_for_event(1000).is_err() {
             // The device may have been unplugged or changed format.
             return Err("no events from the device".into());
+        }
+        if let Some(name) = recheck {
+            if last_check.elapsed() > Duration::from_secs(2) {
+                last_check = Instant::now();
+                if best_match_now(Direction::Render, name).is_some_and(|m| m > NameMatch::Loose) {
+                    return Err(format!("'{name}' is connected now; moving to it").into());
+                }
+            }
         }
         let frames = client.get_available_space_in_frames()? as usize;
         if frames == 0 {
